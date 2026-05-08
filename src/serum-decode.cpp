@@ -4218,6 +4218,16 @@ uint32_t Serum_ColorizeWithMetadatav1(uint8_t* frame) {
     showStatusMessages = (g_serumData.triggerIDs[lastfound][0] > 0xff98 &&
                           g_serumData.triggerIDs[lastfound][0] < 0xffffffff);
     if (showStatusMessages) ignoreUnknownFramesTimeout = 0x2000;
+  } else if (showStatusMessages) {
+	showStatusMessages = false;
+	monochromeMode = false;
+	monochromePaletteMode = false;
+	monochromePaletteV2Length = 0;
+	ignoreUnknownFramesTimeout = 0;
+	lastframe_found = now;
+	if (maxFramesToSkip) {
+	framesSkippedCounter = 0;
+	}
   }
   if (frameID != IDENTIFY_NO_FRAME && !showStatusMessages) {
     if ((monochromeMode || monochromePaletteMode) &&
@@ -4525,6 +4535,16 @@ static uint32_t Serum_ColorizeWithMetadatav2Internal(uint8_t* frame,
     showStatusMessages = (g_serumData.triggerIDs[lastfound][0] > 0xff98 &&
                           g_serumData.triggerIDs[lastfound][0] < 0xffffffff);
     if (showStatusMessages) ignoreUnknownFramesTimeout = 0x2000;
+  } else if (showStatusMessages) {
+	showStatusMessages = false;
+	monochromeMode = false;
+	monochromePaletteMode = false;
+	monochromePaletteV2Length = 0;
+	ignoreUnknownFramesTimeout = 0;
+	lastframe_found = now;
+	if (maxFramesToSkip) {
+	framesSkippedCounter = 0;
+	}
   }
   if (frameID != IDENTIFY_NO_FRAME && !showStatusMessages) {
     if ((monochromeMode || monochromePaletteMode) &&
