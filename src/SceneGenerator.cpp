@@ -104,7 +104,13 @@ bool SceneGenerator::parseCSV(const std::string &csv_filename) {
       data.frameCount = (uint16_t)std::stoi(row[1]);
       data.durationPerFrame = (uint16_t)std::stoi(row[2]);
       if (row.size() >= 4) data.interruptable = (std::stoi(row[3]) == 1);
-      if (row.size() >= 5) data.immediateStart = (std::stoi(row[4]) == 1);
+      if (row.size() >= 5) {
+        const int startMode = std::stoi(row[4]);
+        data.startMode = (startMode == SERUM_SCENE_START_IMMEDIATELY ||
+                          startMode == SERUM_SCENE_START_WITH_NEXT_FRAME)
+                             ? static_cast<uint8_t>(startMode)
+                             : SERUM_SCENE_START_AFTER_FIRST_FRAME;
+      }
       if (row.size() >= 6) data.repeat = (uint8_t)std::stoi(row[5]);
       if (row.size() >= 7)
         data.frameGroups =
@@ -150,6 +156,25 @@ bool SceneGenerator::parseCSV(const std::string &csv_filename) {
   return true;
 }
 
+void SceneGenerator::setSceneData(const std::vector<SceneData> &data) {
+  Reset();
+  m_sceneData = data;
+  for (const SceneData &scene : m_sceneData) {
+    // As parseCSV() reads the autostart column, which is stored clamped.
+    const bool useAutoStartAsEndHold =
+        scene.autoStart > 0 && !scene.interruptable &&
+        ((scene.sceneOptions & FLAG_SCENE_FINISH_MODE_MASK) == 0);
+    if (useAutoStartAsEndHold) {
+      m_sceneEndHoldDurationMs[scene.sceneId] =
+          (uint32_t)scene.autoStart * 1000;
+    } else if (scene.autoStart > 0) {
+      m_autoStartTimer = scene.autoStart;
+      m_autoStartSceneId = scene.sceneId;
+    }
+  }
+  m_active = !m_sceneData.empty();
+}
+
 bool SceneGenerator::generateDump(const std::string &dump_filename, int id) {
   std::ofstream out_dump(dump_filename, std::ios::binary);
   if (!out_dump.is_open()) {
@@ -167,7 +192,9 @@ bool SceneGenerator::generateDump(const std::string &dump_filename, int id) {
     int goups = scene.frameGroups > 0 ? scene.frameGroups : 1;
     for (int group = 1; group <= goups; group++) {
       for (int frameIndex = 0; frameIndex < scene.frameCount; frameIndex++) {
-        cumulative_duration += static_cast<uint32_t>(scene.durationPerFrame);
+        cumulative_duration += frameDurationMs(
+            scene.sceneId, static_cast<uint8_t>(group),
+            static_cast<uint16_t>(frameIndex), scene.durationPerFrame);
 
         // Format as 8-digit hex with 0x prefix
         char hex_line[11];
@@ -200,6 +227,85 @@ bool SceneGenerator::generateDump(const std::string &dump_filename, int id) {
   return true;
 }
 
+bool SceneGenerator::setSceneBase(uint16_t sceneId, uint16_t baseSceneId) {
+  const auto find = [this](uint16_t id) {
+    return std::find_if(
+        m_sceneData.begin(), m_sceneData.end(),
+        [id](const SceneData &data) { return data.sceneId == id; });
+  };
+  auto variant = find(sceneId);
+  const auto base = find(baseSceneId);
+  if (sceneId == baseSceneId || variant == m_sceneData.end() ||
+      base == m_sceneData.end() || base->baseSceneId >= 0)
+    return false;
+  variant->baseSceneId = baseSceneId;
+  variant->frameCount = base->frameCount;
+  variant->frameGroups = base->frameGroups;
+  return true;
+}
+
+bool SceneGenerator::setSceneNext(uint16_t sceneId, uint16_t nextSceneId) {
+  const auto find = [this](uint16_t id) {
+    return std::find_if(
+        m_sceneData.begin(), m_sceneData.end(),
+        [id](const SceneData &data) { return data.sceneId == id; });
+  };
+  auto scene = find(sceneId);
+  if (sceneId == nextSceneId || scene == m_sceneData.end() ||
+      find(nextSceneId) == m_sceneData.end())
+    return false;
+  scene->nextSceneId = nextSceneId;
+  return true;
+}
+
+int32_t SceneGenerator::nextSceneId(uint16_t sceneId) const {
+  for (const SceneData &data : m_sceneData) {
+    if (data.sceneId == sceneId) return data.nextSceneId;
+  }
+  return -1;
+}
+
+bool SceneGenerator::setFrameDuration(uint16_t sceneId, uint8_t group,
+                                      uint16_t frameIndex,
+                                      uint16_t durationMs) {
+  const auto scene = std::find_if(
+      m_sceneData.begin(), m_sceneData.end(),
+      [sceneId](const SceneData &data) { return data.sceneId == sceneId; });
+  if (scene == m_sceneData.end() || durationMs == 0 || group == 0 ||
+      group > std::max<uint8_t>(1, scene->frameGroups) ||
+      frameIndex >= scene->frameCount)
+    return false;
+  m_frameDurationsMs[frameDurationKey(sceneId, group, frameIndex)] = durationMs;
+  return true;
+}
+
+uint16_t SceneGenerator::frameDurationMs(uint16_t sceneId, uint8_t group,
+                                         uint16_t frameIndex,
+                                         uint16_t sceneDurationMs) const {
+  if (m_frameDurationsMs.empty()) return sceneDurationMs;
+  const auto it =
+      m_frameDurationsMs.find(frameDurationKey(sceneId, group, frameIndex));
+  return it != m_frameDurationsMs.end() ? it->second : sceneDurationMs;
+}
+
+uint16_t SceneGenerator::framesSceneId(uint16_t sceneId) const {
+  for (const SceneData &data : m_sceneData) {
+    if (data.sceneId == sceneId) {
+      return data.baseSceneId >= 0 ? static_cast<uint16_t>(data.baseSceneId)
+                                   : sceneId;
+    }
+  }
+  return sceneId;
+}
+
+uint8_t SceneGenerator::getSceneStartMode(uint16_t sceneId) const {
+  auto it = std::find_if(
+      m_sceneData.begin(), m_sceneData.end(),
+      [sceneId](const SceneData &data) { return data.sceneId == sceneId; });
+  return it == m_sceneData.end() ? SERUM_SCENE_START_AFTER_FIRST_FRAME
+                                 : it->startMode;
+}
+
 bool SceneGenerator::getSceneInfo(uint16_t sceneId, uint16_t &frameCount,
                                   uint16_t &durationPerFrame,
                                   bool &interruptable, bool &startImmediately,
@@ -222,7 +328,7 @@ bool SceneGenerator::getSceneInfo(uint16_t sceneId, uint16_t &frameCount,
   frameCount = it->frameCount;
   durationPerFrame = it->durationPerFrame;
   interruptable = it->interruptable;
-  startImmediately = it->immediateStart;
+  startImmediately = it->startMode == SERUM_SCENE_START_IMMEDIATELY;
   repeat = it->repeat;
   sceneOptions = it->sceneOptions;
   return true;

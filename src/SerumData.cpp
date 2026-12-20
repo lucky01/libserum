@@ -3,10 +3,11 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
-#include <unordered_set>
 
 #include "DecompressingIStream.h"
+#include "SerumSigning.h"
 #include "miniz/miniz.h"
+#include "serum-accel.h"
 #include "serum-version.h"
 
 #ifdef _MSC_VER
@@ -70,7 +71,7 @@ SerumData::SerumData()
       dyna4cols(0),
       dyna4cols_v2(0, false, true),
       dyna4cols_v2_extra(0, false, true),
-      framesprites(255),
+      framesprites(SERUM_NO_SPRITE),
       spritedescriptionso(0),
       spritedescriptionso_opaque(0, false, true, true, 0, 1),
       spritedescriptionsc(0),
@@ -89,6 +90,8 @@ SerumData::SerumData()
       spritedetdwordpos(0),
       spritedetareas(0),
       triggerIDs(0xffffffff),
+      pupTriggerIDs(0xffffffff),
+      monochromeTriggerIDs(0xffffffff),
       framespriteBB(0, false, true),
       isextrabackground(0, true),
       backgroundframes(0, false, true),
@@ -129,8 +132,48 @@ SerumData::SerumData()
 
 SerumData::~SerumData() {}
 
+bool SerumData::ResolveLightAction(const SerumLightAction &action,
+                                   Serum_Light_Effect &effect) const {
+  effect = {};
+  effect.brightness = 255;
+  switch (action.kind) {
+    case SERUM_LIGHT_EFFECT:
+      if (action.effect >= lightEffects.size()) return false;
+      effect = lightEffects[action.effect].effect;
+      return true;
+    case SERUM_LIGHT_COLOR:
+      // FX_MODE_STATIC with the color.
+      effect.colors[0] = action.color;
+      return true;
+    case SERUM_LIGHT_OFF:
+      return true;
+    default:
+      return false;
+  }
+}
+
 void SerumData::Clear() {
   m_packingSidecarsNormalized = false;
+  // Part of the colorization, not of the library: a cROM with a header older
+  // than revision 20, or a v1 one, never sets it, so it has to go with the
+  // rest or the next load would hash 256x64 pixels of a 128x32 frame.
+  is256x64 = false;
+  scalingAlgorithm = SERUM_SCALING_SCALE2X;
+  shadowOffsetMode = SERUM_SHADOW_OFFSET_NATIVE;
+  scenesFromColorization = false;
+  scalingFromColorization = false;
+  hasLights = false;
+  lightEffects.clear();
+  lightFrames.clear();
+  for (SerumLightAction &action : lightDefaults) action = {};
+  originalOnlySets.clear();
+  sceneFramesFromColorization = false;
+  sceneFrames.clear();
+  dofFrames.clear();
+  spriteOffsets.clear();
+  noticeFrameId = kNoNoticeFrame;
+  noticeOriginal.clear();
+  colorizationText.clear();
   hashcodes.clear();
   shapecompmode.clear();
   compmaskID.clear();
@@ -166,6 +209,9 @@ void SerumData::Clear() {
   spritedetdwords.clear();
   spritedetdwordpos.clear();
   triggerIDs.clear();
+  pupTriggerIDs.clear();
+  monochromeTriggerIDs.clear();
+  frameTriggersFromColorization = false;
   framespriteBB.clear();
   isextrabackground.clear();
   backgroundframes.clear();
@@ -217,11 +263,14 @@ void SerumData::BuildCriticalTriggerLookup() {
   }
 
   for (uint32_t frameId = 0; frameId < nframes; ++frameId) {
-    if (frameId < frameIsScene.size() && frameIsScene[frameId] != 0) {
+    if ((frameId < frameIsScene.size() && frameIsScene[frameId] != 0) ||
+        IsNoticeFrame(frameId)) {
       continue;
     }
 
-    const uint32_t triggerId = triggerIDs[frameId][0];
+    const uint32_t triggerId = SerumVersion == SERUM_V2
+                                   ? monochromeTriggerIDs[frameId][0]
+                                   : triggerIDs[frameId][0];
     if (triggerId != kMonochromeTriggerId &&
         triggerId != kMonochromePaletteTriggerId) {
       continue;
@@ -249,9 +298,25 @@ void SerumData::RefreshPreparedLoadMetadata() {
     }
   }
 
+  SparseVector<uint32_t> &pupTriggers =
+      SerumVersion == SERUM_V2 ? pupTriggerIDs : triggerIDs;
   for (uint32_t frameId = 0; frameId < nframes; ++frameId) {
-    if (triggerIDs[frameId][0] < kPupTriggerMaxThreshold) {
+    if (pupTriggers[frameId][0] < kPupTriggerMaxThreshold) {
       ++publicTriggerCount;
+    }
+  }
+}
+
+void SerumData::SplitFrameTriggers() {
+  const uint32_t none = 0xffffffff;
+  for (uint32_t frameId = 0; frameId < nframes; ++frameId) {
+    uint32_t triggerId = triggerIDs[frameId][0];
+    if (triggerId == none) continue;
+    if (triggerId >= kMonochromePaletteTriggerId) {
+      monochromeTriggerIDs.set(frameId, &triggerId, 1);
+      triggerIDs.set(frameId, &none, 1);
+    } else if (triggerId < kPupTriggerMaxThreshold) {
+      pupTriggerIDs.set(frameId, &triggerId, 1);
     }
   }
 }
@@ -435,7 +500,21 @@ void SerumData::BuildPackingSidecarsAndNormalize() {
     frameHasDynamic[frameId] = anyActive ? 1 : 0;
   }
 
-  if (extraFramePixels > 0) {
+  // A 128x32 project renders its 64-row plane in layer mode only: the SD
+  // dynamic zones with the SD shadows, upscaled (Colorize_Framev2). It never
+  // reads the extra plane's dynamic masks, colours and shadow tables, so they
+  // are dropped here instead of being kept in memory and in a cROMc. An
+  // is256x64 project renders that plane natively and keeps them.
+  const bool extraDynamicUnused = fheight == 32 && !is256x64;
+  if (extraDynamicUnused) {
+    dynamasks_extra.clear();
+    dynamasks_extra_active.clear();
+    dyna4cols_v2_extra.clear();
+    dynashadowsdir_extra.clear();
+    dynashadowscol_extra.clear();
+  }
+
+  if (extraFramePixels > 0 && !extraDynamicUnused) {
     normalized.resize(extraFramePixels);
     flags.resize(extraFramePixels);
     frameHasDynamicExtra.assign(nframes, 0);
@@ -555,6 +634,50 @@ bool SerumData::HasSpriteRuntimeSidecars() const {
     return false;
   }
   return true;
+}
+
+SparseVector<uint8_t> SerumData::NarrowFrameSprites() const {
+  SparseVector<uint8_t> legacy(255);
+  const uint32_t slots = SpritesPerFrame();
+  if (slots > LEGACY_SPRITES_PER_FRAME) {
+    throw std::runtime_error(
+        "more than 32 sprites per frame need concentrate version 10");
+  }
+  std::vector<uint8_t> narrow(slots);
+  SerumData &self = const_cast<SerumData &>(*this);
+  for (uint32_t frameId = 0; frameId < nframes; ++frameId) {
+    const uint16_t *wide = self.framesprites[frameId];
+    for (uint32_t i = 0; i < slots; ++i) {
+      if (wide[i] != SERUM_NO_SPRITE && wide[i] >= 255) {
+        throw std::runtime_error(
+            "sprite IDs from 255 on need concentrate version 10");
+      }
+      narrow[i] =
+          wide[i] == SERUM_NO_SPRITE ? 255 : static_cast<uint8_t>(wide[i]);
+    }
+    legacy.set(frameId, narrow.data(), slots);
+  }
+  return legacy;
+}
+
+void SerumData::WidenFrameSprites(SparseVector<uint8_t> &legacy) {
+  framesprites = SparseVector<uint16_t>(SERUM_NO_SPRITE);
+  const size_t slots = legacy.valuesPerElement() > 0
+                           ? legacy.valuesPerElement()
+                           : static_cast<size_t>(LEGACY_SPRITES_PER_FRAME);
+  std::vector<uint16_t> wide(slots, SERUM_NO_SPRITE);
+  // An empty frame first: the slot count and the empty value of every frame.
+  framesprites.set(0, wide.data(), slots);
+  for (uint32_t frameId = 0; frameId < nframes; ++frameId) {
+    if (!legacy.hasData(frameId)) {
+      continue;
+    }
+    const uint8_t *narrow = legacy[frameId];
+    for (size_t i = 0; i < slots; ++i) {
+      wide[i] = narrow[i] == 255 ? SERUM_NO_SPRITE : narrow[i];
+    }
+    framesprites.set(frameId, wide.data(), slots);
+  }
 }
 
 void SerumData::BuildSpriteRuntimeSidecars() {
@@ -685,18 +808,21 @@ void SerumData::BuildSpriteRuntimeSidecars() {
     }
   }
 
+  const uint32_t slots = SpritesPerFrame();
   spriteCandidateIds.reserve(static_cast<size_t>(nframes) *
-                             MAX_SPRITES_PER_FRAME / 2);
+                             LEGACY_SPRITES_PER_FRAME / 2);
   spriteCandidateSlots.reserve(static_cast<size_t>(nframes) *
-                               MAX_SPRITES_PER_FRAME / 2);
+                               LEGACY_SPRITES_PER_FRAME / 2);
   for (uint32_t frameId = 0; frameId < nframes; ++frameId) {
     spriteCandidateOffsets[frameId] =
         static_cast<uint32_t>(spriteCandidateIds.size());
-    std::unordered_set<uint8_t> dedupe;
-    dedupe.reserve(MAX_SPRITES_PER_FRAME);
-    for (uint32_t i = 0; i < MAX_SPRITES_PER_FRAME; ++i) {
-      const uint8_t spriteId = framesprites[frameId][i];
-      if (spriteId >= 255 || spriteId >= nsprites) {
+    // Every slot is a candidate of its own, a sprite in two slots too: each
+    // slot has its own bounding box and offset, and the runtime drops a find
+    // that repeats an earlier one.
+    const uint16_t *frameSprites = framesprites[frameId];
+    for (uint32_t i = 0; i < slots; ++i) {
+      const uint16_t spriteId = frameSprites[i];
+      if (spriteId == SERUM_NO_SPRITE || spriteId >= nsprites) {
         break;
       }
       if (!spriteoriginal.hasData(spriteId) ||
@@ -704,9 +830,6 @@ void SerumData::BuildSpriteRuntimeSidecars() {
         continue;
       }
       if (spriteDetectOffsets[spriteId] == spriteDetectOffsets[spriteId + 1]) {
-        continue;
-      }
-      if (!dedupe.insert(spriteId).second) {
         continue;
       }
       spriteCandidateIds.push_back(spriteId);
@@ -787,6 +910,7 @@ void SerumData::LogSparseVectorProfileSnapshot() {
 void SerumData::BuildColorRotationLookup() {
   colorRotationLookupByFrameAndColor.clear();
   if (SerumVersion != SERUM_V2 || nframes == 0) {
+    serum_accel::RotationLookupChanged(*this);
     return;
   }
 
@@ -815,6 +939,7 @@ void SerumData::BuildColorRotationLookup() {
 
   buildPlane(false);
   buildPlane(true);
+  serum_accel::RotationLookupChanged(*this);
 }
 
 bool SerumData::TryGetColorRotation(uint32_t frameId, uint16_t color,
@@ -918,6 +1043,14 @@ bool SerumData::SaveToFile(const char *filename) {
     uint16_t littleVersion = ToLittleEndian16(concentrateFileVersion);
     fwrite(&littleVersion, sizeof(uint16_t), 1, fp);
 
+    // The colorization's text, readable as it is (ReadColorizationText()).
+    if (concentrateFileVersion > SERUM_CONCENTRATE_VERSION_STABLE) {
+      const uint32_t textSize =
+          ToLittleEndian32((uint32_t)colorizationText.size());
+      fwrite(&textSize, sizeof(uint32_t), 1, fp);
+      fwrite(colorizationText.data(), 1, colorizationText.size(), fp);
+    }
+
     // Write original size
     uint32_t littleEndianSize =
         ToLittleEndian32((uint32_t)srcLen);  // Use srcLen directly
@@ -979,12 +1112,51 @@ bool SerumData::LoadFromFile(const char *filename, const uint8_t flags) {
       return false;
     }
 
+    if (concentrateFileVersion == 6) {
+      Log("The cROMc version of %s is an older development version and a newer "
+          "stable version is available. If you have a cROM or cRZ file next to "
+          "the cROMc file, delete the cROMc file and restart. An updated cROMc "
+          "will be generated. If not, download a newer version of the cROMc.",
+          filename);
+      fclose(fp);
+      return false;
+    }
+
     if (concentrateFileVersion > SERUM_CONCENTRATE_VERSION) {
       Log("The cROMc version of %s is newer than the maximum supported by this "
           "version of libserum. Get a newer version of libserum.",
           filename);
       fclose(fp);
       return false;
+    }
+
+    if (concentrateFileVersion > SERUM_CONCENTRATE_VERSION_STABLE &&
+        concentrateFileVersion < SERUM_CONCENTRATE_VERSION) {
+      Log("The cROMc version %d of %s is a development version that is not "
+          "read any more. Get the colorization's current cROMc.",
+          concentrateFileVersion, filename);
+      fclose(fp);
+      return false;
+    }
+
+    // The colorization's text.
+    uint32_t textBytes = 0;
+    if (concentrateFileVersion > SERUM_CONCENTRATE_VERSION_STABLE) {
+      uint32_t littleTextSize = 0;
+      if (fread(&littleTextSize, sizeof(uint32_t), 1, fp) != 1 ||
+          FromLittleEndian32(littleTextSize) > kMaxColorizationTextBytes) {
+        Log("Failed to read the header of %s", filename);
+        fclose(fp);
+        return false;
+      }
+      textBytes = FromLittleEndian32(littleTextSize);
+      colorizationText.assign(textBytes, '\0');
+      if (textBytes > 0 &&
+          fread(&colorizationText[0], 1, textBytes, fp) != textBytes) {
+        Log("Failed to read the header of %s", filename);
+        fclose(fp);
+        return false;
+      }
     }
 
     // Read original size
@@ -1011,9 +1183,18 @@ bool SerumData::LoadFromFile(const char *filename, const uint8_t flags) {
       return false;
     }
     uint32_t totalSize = (uint32_t)totalSizeLong;
+    // A signed cROMc ends with its signature (SerumSigning.h), which is no
+    // part of the compressed data.
+    if (concentrateFileVersion > SERUM_CONCENTRATE_VERSION_STABLE) {
+      totalSize -= (uint32_t)serum_signing::TrailerBytes(fp, totalSize);
+    }
 
-    // Adjust for magic(4) + version bytes(2) + size bytes(4)
-    uint32_t headerSize = 4 + sizeof(uint16_t) + sizeof(uint32_t);
+    // Adjust for magic(4) + version bytes(2) + the text + size bytes(4)
+    uint32_t headerSize =
+        4 + sizeof(uint16_t) + sizeof(uint32_t) +
+        (concentrateFileVersion > SERUM_CONCENTRATE_VERSION_STABLE
+             ? sizeof(uint32_t) + textBytes
+             : 0);
     fseek(fp, headerSize, SEEK_SET);
 
     // Calculate compressed size
@@ -1031,6 +1212,22 @@ bool SerumData::LoadFromFile(const char *filename, const uint8_t flags) {
       return false;
     }
     Log("cROMc compressed size %u", compressedSize);
+
+    // The content is read from here on (serum_accel::ContentReadBegins()).
+    struct ContentReadScope {
+      FILE *fp;
+      bool ended = false;
+      ContentReadScope(FILE *file, uint64_t headerBytes, uint64_t contentBytes)
+          : fp(file) {
+        serum_accel::ContentReadBegins(fp, headerBytes, contentBytes);
+      }
+      void End(bool complete) {
+        if (ended) return;
+        ended = true;
+        serum_accel::ContentReadEnds(fp, complete);
+      }
+      ~ContentReadScope() { End(false); }
+    } contentRead(fp, headerSize, totalSize);
 
     // File-based cROMc load must stay streaming to avoid requiring the full
     // inflated payload in memory on constrained devices.
@@ -1056,6 +1253,7 @@ bool SerumData::LoadFromFile(const char *filename, const uint8_t flags) {
                                     ? std::chrono::steady_clock::now()
                                     : std::chrono::steady_clock::time_point{};
 
+    contentRead.End(true);
     fclose(fp);
     DebugLogSceneLookupSummary("post-load-file");
     if (loadTimingEnabled) {
@@ -1122,12 +1320,52 @@ bool SerumData::LoadFromBuffer(const uint8_t *data, size_t size,
       return false;
     }
 
+    if (concentrateFileVersion > SERUM_CONCENTRATE_VERSION_STABLE &&
+        concentrateFileVersion < SERUM_CONCENTRATE_VERSION) {
+      Log("The cROMc version %d is a development version that is not read any "
+          "more.",
+          concentrateFileVersion);
+      return false;
+    }
+
+    // The colorization's text, in the current version.
+    size_t textField = 0;
+    if (concentrateFileVersion > SERUM_CONCENTRATE_VERSION_STABLE) {
+      uint32_t littleTextSize = 0;
+      if (size < 4 + sizeof(uint16_t) + sizeof(uint32_t)) {
+        Log("File too small");
+        return false;
+      }
+      memcpy(&littleTextSize, data + 4 + sizeof(uint16_t), sizeof(uint32_t));
+      const uint32_t textBytes = FromLittleEndian32(littleTextSize);
+      if (textBytes > kMaxColorizationTextBytes ||
+          size < 4 + sizeof(uint16_t) + 2 * sizeof(uint32_t) + textBytes) {
+        Log("File too small");
+        return false;
+      }
+      colorizationText.assign(reinterpret_cast<const char *>(data) + 4 +
+                                  sizeof(uint16_t) + sizeof(uint32_t),
+                              textBytes);
+      textField = sizeof(uint32_t) + textBytes;
+    }
+
     uint32_t littleEndianSize;
-    memcpy(&littleEndianSize, data + 4 + sizeof(uint16_t), sizeof(uint32_t));
+    memcpy(&littleEndianSize, data + 4 + sizeof(uint16_t) + textField,
+           sizeof(uint32_t));
     const uint32_t originalSize = FromLittleEndian32(littleEndianSize);
     Log("cROMc size %u", originalSize);
 
-    const size_t headerSize = 4 + sizeof(uint16_t) + sizeof(uint32_t);
+    const size_t headerSize =
+        4 + sizeof(uint16_t) + textField + sizeof(uint32_t);
+    // A signed cROMc ends with its signature (SerumSigning.h).
+    if (concentrateFileVersion > SERUM_CONCENTRATE_VERSION_STABLE &&
+        size >= serum_signing::kTrailerTailBytes &&
+        memcmp(data + size - 4, "SSIG", 4) == 0) {
+      uint32_t littleTrailer = 0;
+      memcpy(&littleTrailer, data + size - 8, sizeof(uint32_t));
+      const uint32_t trailer = FromLittleEndian32(littleTrailer);
+      if (trailer <= size - headerSize) size -= trailer;
+    }
     if (size <= headerSize) {
       Log("File too small");
       return false;

@@ -18,7 +18,12 @@
 SERUM_API void Serum_SetLogCallback(Serum_LogCallback callback,
                                     const void* userData);
 
-/** @brief Load a Serum file.
+/** @brief Load a Serum colorization
+ *
+ * Loads <altcolorpath>/<romname>/<romname>.cROMc, the file the colorization's
+ * author exports, with the scenes and scaling settings it carries. A .cROM or
+ * .cRZ is not loaded; the log names one that is there. No pup.csv or
+ * scaling.txt beside it is read, and nothing is written.
  *
  *  @param altcolorpath: path to the altcolor directory (e.g. "C:\\visual
  * pinball\\vpinmame\\altcolor\\")
@@ -35,6 +40,95 @@ SERUM_API void Serum_SetLogCallback(Serum_LogCallback callback,
 SERUM_API Serum_Frame_Struc* Serum_Load(const char* const altcolorpath,
                                         const char* const romname,
                                         uint8_t flags);
+
+/** @brief Load a colorization an authoring tool hands over
+ *
+ * libserum asks for every element of every block through source->fill(), in
+ * the order of the blocks, and builds the colorization. No file is read or
+ * written apart from the pup.csv: no cROMc, no scaling.txt. A colorization
+ * loaded before is released first, also when the call fails.
+ *
+ * @param source: the header values, fill() and the settings payload
+ * @param csvPath: for a colorization without scenes in its settings, the
+ * pup.csv to read the scenes from, parsed before the lookups are built as
+ * Serum_Load() does for a pup.csv beside a cROMc; NULL for none
+ * @param flags: as for Serum_Load()
+ *
+ * @return As Serum_Load(). NULL if the data cannot be loaded; nothing is
+ * loaded then and Serum_GetLastErrorMessage() says why.
+ */
+SERUM_API Serum_Frame_Struc* Serum_LoadFromSource(
+    const Serum_Colorization_Source* source, const char* const csvPath,
+    uint8_t flags);
+
+/** @brief Write the cROMc of a colorization an authoring tool hands over
+ *
+ * Builds the colorization from the source as Serum_LoadFromSource() does, but
+ * with the smaller packing, and writes its cROMc to cromcPath, the file
+ * Serum_Load() loads. Nothing stays loaded.
+ * Scenes and scaling settings come from the source's settings payload only.
+ *
+ * @return false with Serum_GetLastErrorMessage() when it fails.
+ */
+SERUM_API bool Serum_ConcentrateFromSource(
+    const Serum_Colorization_Source* source, const char* const cromcPath);
+
+/** @brief Write the cROMc of a source, signed by its author
+ *
+ * As Serum_ConcentrateFromSource(), then appends the signature of the file
+ * made with the author's key (see Serum_Signing_Key). key NULL writes an
+ * unsigned cROMc.
+ *
+ * @return false with Serum_GetLastErrorMessage() when it fails, also for a
+ * certificate that is not one of the key.
+ */
+SERUM_API bool Serum_ConcentrateFromSourceSigned(
+    const Serum_Colorization_Source* source, const char* const cromcPath,
+    const Serum_Signing_Key* key);
+
+/** @brief What the signature of the colorization loaded last says
+ *
+ * Set by Serum_Load(): SERUM_AUTHENTICITY_UNSIGNED for a cROMc without a
+ * signature, SERUM_AUTHENTICITY_SIGNED with the author's identity and name for
+ * one that is unchanged since its author signed it, SERUM_AUTHENTICITY_MODIFIED
+ * with the reason for one changed since, or whose signature no trusted key
+ * vouches for. Such a colorization is loaded and colorized all the same, with
+ * a notice on the display at the start and from time to time. A colorization
+ * of Serum_LoadFromSource() is unsigned.
+ *
+ * @param authenticity: its size set to sizeof(Serum_Authenticity)
+ * @return false for a missing or too small structure
+ */
+SERUM_API bool Serum_GetAuthenticity(Serum_Authenticity* authenticity);
+
+/** @brief The colorization's text: its author, license and terms of use
+ *
+ * As the authoring tool wrote it into the cROMc (UTF-8, lines ending with
+ * '\n'); empty when it has none. A cROMc of the current version keeps it
+ * uncompressed in its header, readable without libserum. Valid until the next
+ * load.
+ */
+SERUM_API const char* Serum_GetColorizationText(void);
+
+/** @brief Check the signature of a cROMc without loading it */
+SERUM_API bool Serum_CheckConcentrateSignature(
+    const char* const cromcPath, Serum_Authenticity* authenticity);
+
+/** @brief The public key of a signing key's 32-byte seed */
+SERUM_API bool Serum_Signing_PublicKey(const uint8_t seed[32],
+                                       uint8_t publicKey[32]);
+
+/** @brief Check an author's certificate (its text form)
+ *
+ * Fills authenticity with the identity and name the certificate names, and,
+ * when it is not trusted, the reason (status SERUM_AUTHENTICITY_MODIFIED).
+ *
+ * @param publicKey: the key the certificate has to be for, or NULL
+ * @return true for a certificate a trusted key vouches for
+ */
+SERUM_API bool Serum_Signing_CheckCertificate(const char* const certificate,
+                                              const uint8_t publicKey[32],
+                                              Serum_Authenticity* authenticity);
 
 /** @brief Set timeout for skipping unknown frames
  *
@@ -59,11 +153,20 @@ SERUM_API void Serum_SetMaximumUnknownFramesToSkip(uint8_t maximum);
 SERUM_API void Serum_SetStandardPalette(const uint8_t* palette,
                                         const int bitDepth);
 
-/** @brief Enable or disable automatic cROMc generation
+/** @brief Get the upscaling algorithm selected for the loaded colorization
  *
- * @param generate: true to generate/save cROMc data, false to disable
+ * Valid after a successful Serum_Load(). The value comes from the cROMc header,
+ * as the colorization's editor set it.
+ *
+ * Callers that scale libserum's output frame further (for example to fit a
+ * physical DMD) should use this so their scaling matches the scaling libserum
+ * applied internally. The value is the authored choice and is reported even
+ * when this particular load has no extra-resolution plane to upscale into.
+ *
+ * @return One of the SERUM_SCALING_* constants; SERUM_SCALING_SCALE2X (the
+ * default) if nothing is loaded
  */
-SERUM_API void Serum_SetGenerateCRomC(bool generate);
+SERUM_API uint8_t Serum_GetScalingAlgorithm(void);
 
 /** @brief Release the content and memory of the loaded Serum file.
  */
@@ -117,6 +220,27 @@ SERUM_API void Serum_EnablePupTrigers(void);
  * @return true if metadata was filled, false on invalid arguments
  */
 SERUM_API bool Serum_GetRuntimeMetadata(Serum_Runtime_Metadata* metadata);
+// The speaker light effects the frames colorized since the last call start:
+// bit n of the result set means effects[n] is the new effect of channel n. 0
+// when nothing changed. A host sends them to the lights as they come; the
+// frame rendering does not wait for them.
+SERUM_API uint32_t
+Serum_GetLightEffects(Serum_Light_Effect effects[SERUM_LIGHT_CHANNELS]);
+// The effects the colorization gives each channel when nothing else plays
+// (off for a channel without one); bit n set for every channel the
+// colorization has light settings for, 0 for one without speaker lights.
+SERUM_API uint32_t
+Serum_GetDefaultLightEffects(Serum_Light_Effect effects[SERUM_LIGHT_CHANNELS]);
+// The DOF events of the frames shown since the last call, in the order they
+// came: up to `capacity` of them into `events`, returning how many. Those
+// that did not fit stay for the next call. A frame emits its events when it is
+// shown, not again while it stays on the display; an event with a turn-off
+// value has that value emitted with the next frame shown, unless that frame
+// sets the same element itself. A host passes them to libdof
+// (DOF::DataReceive()) as they come; libserum keeps up to
+// SERUM_DOF_EVENTS_KEPT of them and drops more until they are fetched.
+SERUM_API uint32_t Serum_GetDofEvents(Serum_Dof_Event* events,
+                                      uint32_t capacity);
 
 /** @brief Get the full version of this library
  *
@@ -129,6 +253,18 @@ SERUM_API const char* Serum_GetVersion(void);
  * @return A string formatted "major.minor"
  */
 SERUM_API const char* Serum_GetMinorVersion(void);
+
+/** @brief Get the last fatal runtime error message
+ *
+ * Returns the most recent top-level exception/fatal error captured by the DLL,
+ * or the reason the last Serum_LoadFromSource() or
+ * Serum_ConcentrateFromSource() call failed.
+ * The returned pointer is owned by libserum and remains valid until the next
+ * API call that updates the stored error state.
+ *
+ * @return Empty string if no fatal error has been recorded
+ */
+SERUM_API const char* Serum_GetLastErrorMessage(void);
 
 /** @brief Parse a scene description file in CSV format
  *
